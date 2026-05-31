@@ -1,0 +1,1460 @@
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 4 ]; then
+    while getopts s:t: option
+    do
+        case "${option}"
+            in
+            s)sample=${OPTARG};;
+            t)cpus=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: vann-kit.sh -s SRR4408051 -t 64 ;exit
+fi
+
+export APPTAINER=/data/logictek/apptainer
+export DB=/data/logictek/db
+export SAMPLE=$sample
+export CPUS=$cpus
+export vCPUS=$((cpus/2))
+
+SECONDS=0
+
+# 1. data prep
+
+cd /data/logictek/LT-2024-1016-1/
+
+# 2. trimmomatic.sh
+
+mkdir -p $SAMPLE/trimmomatic
+
+apptainer exec $APPTAINER/trimmomatic-0.39.sif                 \
+     trimmomatic PE                                            \
+     -threads $CPUS -phred33                                   \
+     raw_data/${SAMPLE}_1.fq.gz                                \
+     raw_data/${SAMPLE}_2.fq.gz                                \
+     $SAMPLE/trimmomatic/${SAMPLE}_1.fastq $SAMPLE/trimmomatic/${SAMPLE}_1_singleton.fastq      \
+     $SAMPLE/trimmomatic/${SAMPLE}_2.fastq $SAMPLE/trimmomatic/${SAMPLE}_2_singleton.fastq      \
+     ILLUMINACLIP:/opt/tools/Trimmomatic-0.39/adapters/NexteraPE_TruSeq3-PE-2.fa:2:30:10:2:True \
+     SLIDINGWINDOW:4:15                                        \
+     LEADING:3 TRAILING:3 MINLEN:36
+
+# 3. bmtagger.sh
+
+mkdir -p $SAMPLE/bmtagger/reads
+apptainer exec -B $DB $APPTAINER/bmtagger-kit-0.0.2.sif  \
+       bmtagger-kit                                      \
+       -c $vCPUS                                         \
+       -l $SAMPLE                                        \
+       -d $DB/bmtagger/hg38/hg38                         \
+       $SAMPLE/trimmomatic/${SAMPLE}_1.fastq             \
+       $SAMPLE/trimmomatic/${SAMPLE}_2.fastq             \
+       $SAMPLE/bmtagger
+
+# 4. metaphlan4.sh
+
+mkdir -p $SAMPLE/metaphlan4
+cat $SAMPLE/bmtagger/reads/${SAMPLE}.R?.fastq > $SAMPLE/metaphlan4/$SAMPLE.fastq
+apptainer exec -B $DB $APPTAINER/humann-3.9.sif           \
+    metaphlan $SAMPLE/metaphlan4/$SAMPLE.fastq            \
+        --input_type fastq                                \
+        --nproc $CPUS                                     \
+        --bowtie2db $DB/metaphlan4/metaphlan_databases    \
+        --index mpa_vJun23_CHOCOPhlAnSGB_202307           \
+        --bowtie2out $SAMPLE/metaphlan4/bowtie2.txt       \
+        -o $SAMPLE/metaphlan4/profiled_metagenome.txt
+
+apptainer exec $APPTAINER/pigz-2.8.sif pigz               \
+    $SAMPLE/metaphlan4/bowtie2.txt
+
+rm -rf $SAMPLE/metaphlan4/$SAMPLE.fastq
+
+# 5. args_oap.sh
+
+mkdir -p  $SAMPLE/args_oap/inputs
+
+apptainer exec $APPTAINER/fastx-utils-0.0.3.sif       \
+      fastx-utils interleave -f                       \
+      $SAMPLE/bmtagger/reads/$SAMPLE.R1.fastq         \
+      $SAMPLE/bmtagger/reads/$SAMPLE.R2.fastq         \
+      >$SAMPLE/args_oap/inputs/$SAMPLE.fastq
+
+
+apptainer exec $APPTAINER/args_oap-3.2.4.sif args_oap \
+      stage_one                      \
+      -i $SAMPLE/args_oap/inputs     \
+      -o $SAMPLE/args_oap/stage_one  \
+      -f fastq                       \
+      -t $CPUS
+
+apptainer exec $APPTAINER/args_oap-3.2.4.sif args_oap \
+      stage_two \
+      -i $SAMPLE/args_oap/stage_one  \
+      -o $SAMPLE/args_oap/stage_two  \
+      -t $CPUS
+
+rm -rf $SAMPLE/args_oap/inputs/$SAMPLE.fastq
+
+# 6. vfdb.sh
+
+mkdir -p  $SAMPLE/vfdb/inputs
+
+apptainer exec $APPTAINER/fastx-utils-0.0.3.sif       \
+      fastx-utils interleave -f                       \
+      $SAMPLE/bmtagger/reads/$SAMPLE.R1.fastq         \
+      $SAMPLE/bmtagger/reads/$SAMPLE.R2.fastq         \
+      >$SAMPLE/vfdb/inputs/$SAMPLE.fastq
+
+apptainer exec -B $DB                \
+      $APPTAINER/args_oap-3.2.4.sif args_oap \
+      stage_one                      \
+      -i $SAMPLE/vfdb/inputs         \
+      -o $SAMPLE/vfdb/stage_one      \
+      -f fastq                       \
+      -t $CPUS                       \
+      --database $DB/vfdb/vfdb_setA.faa
+
+apptainer exec -B $DB               \
+       $APPTAINER/args_oap-3.2.4.sif args_oap \
+       stage_two                    \
+      -i $SAMPLE/vfdb/stage_one     \
+      -o $SAMPLE/vfdb/stage_two     \
+      -t $CPUS                      \
+      --database $DB/vfdb/vfdb_setA.faa  \
+      --structure1 $DB/vfdb/structure.txt
+
+rm -rf $SAMPLE/vfdb/inputs/$SAMPLE.fastq
+
+# 7. megahit.sh
+
+mkdir -p $SAMPLE/assembly
+apptainer exec $APPTAINER/megahit-1.2.9.sif megahit      \
+      -1 $SAMPLE/bmtagger/reads/$SAMPLE.R1.fastq         \
+      -2 $SAMPLE/bmtagger/reads/$SAMPLE.R2.fastq         \
+      -o $SAMPLE/assembly/megahit                        \
+      --force --presets meta-sensitive                   \
+      --out-prefix $SAMPLE                               \
+      -t $CPUS
+
+rm -rf $SAMPLE/assembly/megahit/intermediate_contigs
+
+apptainer exec $APPTAINER/seqtk-1.4.sif                 \
+    seqtk rename                                        \
+    $SAMPLE/assembly/megahit/$SAMPLE.contigs.fa         \
+    ${SAMPLE}_ |                                        \
+    apptainer exec $APPTAINER/seqtk-1.4.sif             \
+       seqtk seq -C                                     \
+    >$SAMPLE/assembly/$SAMPLE.fasta
+
+# 8. circularity.sh
+
+mkdir -p $SAMPLE/circularity/pairs_local
+mkdir -p $SAMPLE/circularity/summarize
+mkdir -p $SAMPLE/circularity/contigs
+mkdir -p $SAMPLE/circularity/shape
+
+apptainer exec $APPTAINER/ctig-kit-0.0.3.sif ctig-tk fragment \
+     $SAMPLE/assembly/$SAMPLE.fasta                           \
+     >$SAMPLE/circularity/pairs_local/$SAMPLE.fragment.fa
+
+apptainer exec $APPTAINER/ctig-kit-0.0.3.sif usearch \
+      -pairs_local                                   \
+      $SAMPLE/circularity/pairs_local/$SAMPLE.fragment.fa              \
+      -id 0.97                                       \
+      -userout $SAMPLE/circularity/pairs_local/$SAMPLE.pairs_local.txt \
+      -evalue 10                                     \
+      -userfields query+target+id+alnlen+mism+opens+qlo+qhi+tlo+thi+evalue+bits+ql+tl+qframe+tframe \
+      2> /dev/null                                   \
+      1>&2
+
+apptainer exec $APPTAINER/ctig-kit-0.0.3.sif ctig-tk circle \
+    -i 0.97 \
+    -l 99   \
+    -s 10   \
+    $SAMPLE/circularity/pairs_local/$SAMPLE.pairs_local.txt  \
+         $SAMPLE/assembly/$SAMPLE.fasta                      \
+    2> $SAMPLE/circularity/pairs_local/$SAMPLE.ctigs.txt     \
+    1> $SAMPLE/circularity/pairs_local/$SAMPLE.ctigs.fasta
+
+apptainer exec $APPTAINER/ctig-kit-0.0.3.sif fastx-utils view           \
+        $SAMPLE/circularity/pairs_local/$SAMPLE.ctigs.fasta             \
+     |apptainer exec $APPTAINER/ctig-kit-0.0.3.sif fastx-utils subseq   \
+        $SAMPLE/assembly/$SAMPLE.fasta -                                \
+     |apptainer exec $APPTAINER/ctig-kit-0.0.3.sif fastx-utils length   \
+        -s 2000 -                                                       \
+     > $SAMPLE/circularity/shape/$SAMPLE.circular.fasta
+
+apptainer exec $APPTAINER/ctig-kit-0.0.3.sif fastx-utils view      \
+       $SAMPLE/circularity/shape/$SAMPLE.circular.fasta            \
+    |apptainer exec $APPTAINER/ctig-kit-0.0.3.sif tsv-utils pad    \
+       -r - circular                                               \
+    >$SAMPLE/circularity/shape/$SAMPLE.circular.txt
+
+apptainer exec $APPTAINER/ctig-kit-0.0.3.sif fastx-utils view           \
+        $SAMPLE/circularity/pairs_local/$SAMPLE.ctigs.fasta             \
+     |apptainer exec $APPTAINER/ctig-kit-0.0.3.sif fastx-utils subseq   \
+        -s $SAMPLE/assembly/$SAMPLE.fasta -                             \
+     |apptainer exec $APPTAINER/ctig-kit-0.0.3.sif fastx-utils length   \
+        -s 4000 -                                                       \
+     > $SAMPLE/circularity/shape/$SAMPLE.linear.fasta
+
+apptainer exec $APPTAINER/ctig-kit-0.0.3.sif fastx-utils view      \
+       $SAMPLE/circularity/shape/$SAMPLE.linear.fasta              \
+    |apptainer exec $APPTAINER/ctig-kit-0.0.3.sif tsv-utils pad    \
+       -r - linear                                                 \
+    >$SAMPLE/circularity/shape/$SAMPLE.linear.txt
+
+cat $SAMPLE/circularity/shape/$SAMPLE.circular.fasta \
+    $SAMPLE/circularity/shape/$SAMPLE.linear.fasta   \
+    > $SAMPLE/circularity/contigs/$SAMPLE.fasta
+
+cat $SAMPLE/circularity/shape/$SAMPLE.circular.txt \
+    $SAMPLE/circularity/shape/$SAMPLE.linear.txt   \
+    |cut -f1,2               \
+    |apptainer exec $APPTAINER/ctig-kit-0.0.3.sif tsv-utils add_headline \
+       "#seqname\tshape" -   \
+    >$SAMPLE/circularity/summarize/$SAMPLE.tsv
+
+# 9. genomad.sh
+
+mkdir -p $SAMPLE/geNomad/identify
+mkdir -p $SAMPLE/geNomad/summarize
+mkdir -p $SAMPLE/geNomad/annotation
+
+apptainer exec  -B $DB $APPTAINER/genomad-1.7.6.sif genomad \
+    end-to-end         \
+    --cleanup          \
+    --threads  $CPUS   \
+    --sensitivity 4.2  \
+    --splits 4         \
+    $SAMPLE/circularity/contigs/$SAMPLE.fasta \
+    $SAMPLE/geNomad/identify \
+    $DB/genomad/genomad_db
+
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif vtig-tk \
+    vtig       \
+    -l geNomad \
+    -s $SAMPLE/geNomad/identify/$SAMPLE\_summary/$SAMPLE\_virus_summary.tsv \
+    > $SAMPLE/geNomad/summarize/$SAMPLE.tsv 
+
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif vtig-tk \
+    vtig       \
+    -l plasmid \
+    -s $SAMPLE/geNomad/identify/$SAMPLE\_summary/$SAMPLE\_plasmid_summary.tsv \
+    > $SAMPLE/geNomad/summarize/$SAMPLE\_plasmid.tsv 
+
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif vtig-tk \
+    genomad    \
+    $SAMPLE/geNomad/identify/$SAMPLE\_summary/$SAMPLE\_virus_summary.tsv \
+    > $SAMPLE/geNomad/annotation/$SAMPLE\_hallmarks.tsv
+
+
+# 10. virsorter2.sh
+
+mkdir -p $SAMPLE/virsorter2/identify
+mkdir -p $SAMPLE/virsorter2/summarize
+mkdir -p $SAMPLE/virsorter2/annotation
+
+apptainer exec  $APPTAINER/virsorter2-kit-0.0.4.sif virsorter2-kit \
+    -b 100      \
+    -t 1        \
+    -p $CPUS    \
+    -l 2000     \
+    $SAMPLE/circularity/contigs/$SAMPLE.fasta \
+    $SAMPLE/virsorter2/identify
+
+apptainer exec  $APPTAINER/virsorter2-kit-0.0.3.sif vtig-tk \
+    vtig          \
+    -l VirSorter2 \
+    -s $SAMPLE/virsorter2/identify/report/final-viral-boundary.tsv \
+    >$SAMPLE/virsorter2/summarize/$SAMPLE.tsv
+
+apptainer exec  $APPTAINER/virsorter2-kit-0.0.3.sif vtig-tk \
+    virsorter2 \
+    $SAMPLE/virsorter2/identify/report/final-viral-score.tsv \
+    > $SAMPLE/virsorter2/annotation/$SAMPLE.tsv
+
+# 11. VirFinder
+
+mkdir -p $SAMPLE/virfinder/identify
+mkdir -p $SAMPLE/virfinder/summarize
+
+apptainer exec  $APPTAINER/virfinder-kit-0.0.3.sif virfinder-kit \
+    -t $CPUS \
+    -s 0.9   \
+    -l 2000  \
+    -p 0.05  \
+    $SAMPLE/circularity/contigs/$SAMPLE.fasta \
+    $SAMPLE/virfinder/identify
+
+apptainer exec  $APPTAINER/virfinder-kit-0.0.3.sif vtig-tk \
+    vtig         \
+    -l VirFinder \
+    -s $SAMPLE/virfinder/identify/report/virfinder.txt \
+    > $SAMPLE/virfinder/summarize/$SAMPLE.tsv
+
+# 12. melt
+
+mkdir -p $SAMPLE/melt/summarize
+mkdir -p $SAMPLE/melt/contigs
+mkdir -p $SAMPLE/melt/annotation
+
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils \
+    join \
+    -l seqname \
+    -p 0 \
+     $SAMPLE/geNomad/summarize/$SAMPLE.tsv \
+     $SAMPLE/virsorter2/summarize/$SAMPLE.tsv \
+     $SAMPLE/virfinder/summarize/$SAMPLE.tsv | \
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils \
+     annotation \
+     -p 0  \
+     $SAMPLE/geNomad/summarize/$SAMPLE\_plasmid.tsv \
+     - \
+     > $SAMPLE/melt/summarize/$SAMPLE.tsv
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils \
+    select \
+    -f \
+    -1  $SAMPLE/melt/summarize/$SAMPLE.tsv 0 | \
+    cut -f1 | \
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif fastx-utils \
+     subseq \
+     $SAMPLE/circularity/contigs/$SAMPLE.fasta \
+     - \
+     > $SAMPLE/melt/contigs/$SAMPLE.fasta
+
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils \
+    join \
+    -l seqname \
+    -p 0 \
+    $SAMPLE/geNomad/annotation/$SAMPLE\_hallmarks.tsv \
+    $SAMPLE/virsorter2/annotation/$SAMPLE.tsv \
+    > $SAMPLE/melt/annotation/$SAMPLE.tsv
+
+mkdir -p $SAMPLE/melt/summarize
+mkdir -p $SAMPLE/melt/contigs
+mkdir -p $SAMPLE/melt/annotation
+
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils \
+    join \
+    -l seqname \
+    -p 0 \
+     $SAMPLE/geNomad/summarize/$SAMPLE.tsv \
+     $SAMPLE/virsorter2/summarize/$SAMPLE.tsv \
+     $SAMPLE/virfinder/summarize/$SAMPLE.tsv | \
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils \
+     annotation \
+     -p 0  \
+     $SAMPLE/geNomad/summarize/$SAMPLE\_plasmid.tsv \
+     - \
+     > $SAMPLE/melt/summarize/$SAMPLE.tsv
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils \
+    select \
+    -f \
+    -1  $SAMPLE/melt/summarize/$SAMPLE.tsv 0 | \
+    cut -f1 | \
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif fastx-utils \
+     subseq \
+     $SAMPLE/circularity/contigs/$SAMPLE.fasta \
+     - \
+     > $SAMPLE/melt/contigs/$SAMPLE.fasta
+
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils \
+    join \
+    -l seqname \
+    -p 0 \
+    $SAMPLE/geNomad/annotation/$SAMPLE\_hallmarks.tsv \
+    $SAMPLE/virsorter2/annotation/$SAMPLE.tsv \
+    > $SAMPLE/melt/annotation/$SAMPLE.tsv
+
+# 13. checkv
+
+mkdir -p $SAMPLE/checkv/summarize
+mkdir -p $SAMPLE/checkv/contigs
+mkdir -p $SAMPLE/checkv/provirus
+mkdir -p $SAMPLE/checkv/inspect
+
+apptainer exec -B $DB $APPTAINER/checkv-1.0.3.sif checkv \
+    end_to_end \
+    $SAMPLE/melt/contigs/$SAMPLE.fasta \
+    $SAMPLE/checkv/inspect/ \
+    -d $DB/checkv-db \
+    -t $CPUS
+
+apptainer exec  $APPTAINER/checkv-1.0.1.sif vtig-tk \
+    checkv \
+    $SAMPLE/checkv/inspect/proviruses.fna \
+    1> $SAMPLE/checkv/provirus/$SAMPLE.fasta \
+    2> $SAMPLE/checkv/provirus/$SAMPLE.bed
+
+cat $SAMPLE/checkv/inspect/viruses.fna $SAMPLE/checkv/provirus/$SAMPLE.fasta \
+    1> $SAMPLE/checkv/contigs/$SAMPLE.fasta
+
+apptainer exec  $APPTAINER/checkv-1.0.1.sif tsv-utils \
+    view \
+    -c \
+    $SAMPLE/checkv/inspect/quality_summary.tsv | \
+
+apptainer exec  $APPTAINER/checkv-1.0.1.sif tsv-utils \
+    placehold \
+    - \
+    > $SAMPLE/checkv/summarize/$SAMPLE.tsv
+
+apptainer exec  $APPTAINER/checkv-1.0.1.sif tsv-utils \
+    cut -f1,4 \
+    $SAMPLE/checkv/provirus/$SAMPLE.bed \
+    |apptainer exec  $APPTAINER/checkv-1.0.1.sif \
+    tsv-utils \
+    add_headline \
+    "#seqname\tprovirus_region" \
+    - \
+    > $SAMPLE/checkv/provirus/$SAMPLE.tsv
+
+
+# 14. barrnap
+
+mkdir -p $SAMPLE/barrnap/summarize
+mkdir -p $SAMPLE/barrnap/identify
+
+apptainer exec  $APPTAINER/barrnap-kit-0.0.2.sif barrnap-kit \
+    -k bac \
+    -t $CPUS \
+    -n 5000 \
+    $SAMPLE/checkv/contigs/$SAMPLE.fasta \
+    $SAMPLE/barrnap/identify/$SAMPLE
+
+apptainer exec  $APPTAINER/barrnap-kit-0.0.2.sif barrnap-utils \
+     count \
+     -p  16S_rRNA \
+     $SAMPLE/barrnap/identify/$SAMPLE/rrna/rrna.bed | \
+
+apptainer exec  $APPTAINER/barrnap-kit-0.0.2.sif vtig-tk \
+     format \
+     - \
+     > $SAMPLE/barrnap/summarize/$SAMPLE.tsv
+
+
+# 15. prodigal-gv
+
+mkdir -p $SAMPLE/prodigal/predict
+mkdir -p $SAMPLE/prodigal/orfs
+
+apptainer exec  $APPTAINER/pgv-kit-0.0.1.sif pgv-kit \
+    -n 60      \
+    -t $CPUS   \
+    -l $SAMPLE \
+    $SAMPLE/checkv/contigs/$SAMPLE.fasta \
+    $SAMPLE/prodigal/predict/$SAMPLE
+
+cp -r $SAMPLE/prodigal/predict/$SAMPLE/report \
+    $SAMPLE/prodigal/orfs/$SAMPLE
+
+# 16. uscg
+
+mkdir -p $SAMPLE/uscg/summarize
+mkdir -p $SAMPLE/uscg/fetchMGs
+
+apptainer exec  $APPTAINER/fetchMGs-1.2.sif fetchMGs.pl \
+    -m extraction \
+    -t $CPUS \
+    -p $SAMPLE/prodigal/orfs/$SAMPLE/$SAMPLE.pep  \
+    -o $SAMPLE/uscg/fetchMGs/$SAMPLE
+cut -f1 $SAMPLE/uscg/fetchMGs/$SAMPLE/$SAMPLE.all.marker_genes_scores.table |\
+    apptainer exec  $APPTAINER/fetchMGs-1.2.sif tsv-utils subset -c 4  $SAMPLE/prodigal/orfs/$SAMPLE/$SAMPLE.bed  - |\
+    apptainer exec  $APPTAINER/fetchMGs-1.2.sif tsv-utils uniq -f1 -c - |\
+    apptainer exec  $APPTAINER/fetchMGs-1.2.sif tsv-utils add_headline "#seqname\tn_uscg" - |\
+    apptainer exec  $APPTAINER/fetchMGs-1.2.sif vtig-tk format - \
+    > $SAMPLE/uscg/summarize/$SAMPLE.tsv
+
+
+# 17. vog
+
+mkdir -p $SAMPLE/vog/hmmscan
+mkdir -p $SAMPLE/vog/annotation
+mkdir -p $SAMPLE/vog/summarize
+
+apptainer exec -B $DB  $APPTAINER/vog-kit-0.0.1.sif vog-kit \
+    -t $CPUS    \
+    -e 0.001   \
+    -d $DB/vog \
+    $SAMPLE/prodigal/orfs/$SAMPLE/$SAMPLE.pep \
+    $SAMPLE/vog/hmmscan/$SAMPLE
+
+cut -f1,2 $SAMPLE/vog/hmmscan/$SAMPLE/report/annotation.txt |\
+    tail -n +2 |\
+    apptainer exec  $APPTAINER/vog-kit-0.0.1.sif tsv-utils add_headline "#protein_id\\tVOG" - \
+    > $SAMPLE/vog/annotation/$SAMPLE.tsv
+
+cut -f1 $SAMPLE/vog/hmmscan/$SAMPLE/report/annotation.txt |\
+    apptainer exec  $APPTAINER/vog-kit-0.0.1.sif tsv-utils subset -c 4  $SAMPLE/prodigal/orfs/$SAMPLE/$SAMPLE.bed -  |\
+    apptainer exec  $APPTAINER/vog-kit-0.0.1.sif tsv-utils uniq -f1 -c - |\
+    apptainer exec  $APPTAINER/vog-kit-0.0.1.sif tsv-utils add_headline "#seqname\tn_vog" - |\
+    apptainer exec  $APPTAINER/vog-kit-0.0.1.sif vtig-tk format - \
+    > $SAMPLE/vog/summarize/$SAMPLE.tsv
+
+# 18.virus
+
+mkdir -p $SAMPLE/virus/summarize
+mkdir -p $SAMPLE/virus/contigs
+mkdir -p $SAMPLE/virus/orfs
+mkdir -p $SAMPLE/virus/annotation
+
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils join -l seqname -p 0 \
+    $SAMPLE/checkv/summarize/$SAMPLE.tsv \
+    $SAMPLE/barrnap/summarize/$SAMPLE.tsv \
+    $SAMPLE/uscg/summarize/$SAMPLE.tsv \
+    $SAMPLE/vog/summarize/$SAMPLE.tsv | \
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils annotation -p - $SAMPLE/checkv/provirus/$SAMPLE.tsv - | \
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils annotation -p 0 $SAMPLE/circularity/summarize/$SAMPLE.tsv - | \
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils annotation -p 0 $SAMPLE/melt/annotation/$SAMPLE.tsv - | \
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils annotation -p 0 $SAMPLE/melt/summarize/$SAMPLE.tsv - \
+    > $SAMPLE/virus/annotation/$SAMPLE.tsv
+
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif vtig-tk inspect \
+    -p geNomad,VirSorter2,VirFinder \
+    $SAMPLE/virus/annotation/$SAMPLE.tsv |\
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils subset \
+    -c6 -k - \
+    Complete,High-quality,Medium-quality,Low-quality,Not-determined \
+    > $SAMPLE/virus/summarize/$SAMPLE.tsv
+
+cut -f1 $SAMPLE/virus/summarize/$SAMPLE.tsv | \
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif fastx-utils subseq \
+    $SAMPLE/checkv/contigs/$SAMPLE.fasta - \
+    > $SAMPLE/virus/contigs/$SAMPLE.fasta
+
+mkdir -p $SAMPLE/virus/orfs/$SAMPLE
+
+cut -f1 $SAMPLE/virus/summarize/$SAMPLE.tsv | \
+    apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif tsv-utils subset -c1 \
+    $SAMPLE/prodigal/orfs/$SAMPLE/$SAMPLE.bed - > \
+    $SAMPLE/virus/orfs/$SAMPLE/$SAMPLE.bed
+
+cut -f4 $SAMPLE/virus/orfs/$SAMPLE/$SAMPLE.bed | \
+    apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif fastx-utils subseq \
+    $SAMPLE/prodigal/orfs/$SAMPLE/$SAMPLE.pep - > \
+    $SAMPLE/virus/orfs/$SAMPLE/$SAMPLE.pep
+
+cut -f4 $SAMPLE/virus/orfs/$SAMPLE/$SAMPLE.bed | \
+    apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif fastx-utils subseq $SAMPLE/prodigal/orfs/$SAMPLE/$SAMPLE.fna - > \
+    $SAMPLE/virus/orfs/$SAMPLE/$SAMPLE.fna
+
+
+# 19. taxonomy
+
+mkdir -p $SAMPLE/taxonomy/identify
+mkdir -p $SAMPLE/taxonomy/summarize
+mkdir -p $SAMPLE/taxonomy/annotation
+
+apptainer exec -B $DB  $APPTAINER/genomad-1.7.6.sif \
+    genomad annotate \
+    --cleanup \
+    --threads 40 \
+    --sensitivity 4.2 \
+    --evalue 0.001 \
+    --splits 4 \
+    $SAMPLE/virus/contigs/$SAMPLE.fasta \
+    $SAMPLE/taxonomy/identify/$SAMPLE   \
+    $DB/genomad/genomad_db
+
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif \
+    tsv-utils view \
+    -c $SAMPLE/taxonomy/identify/$SAMPLE/$SAMPLE\_annotate/$SAMPLE\_taxonomy.tsv  \
+    > $SAMPLE/taxonomy/annotation/$SAMPLE.tsv
+
+cut -f1,4,5 $SAMPLE/taxonomy/annotation/$SAMPLE.tsv \
+    > $SAMPLE/taxonomy/summarize/$SAMPLE.tsv
+
+# 20. pfam
+
+mkdir -p $SAMPLE/pfam/hmmscan
+mkdir -p $SAMPLE/pfam/summarize
+mkdir -p $SAMPLE/pfam/annotation
+
+apptainer exec -B $DB  $APPTAINER/pfam-kit-0.0.1.sif \
+    pfam-kit \
+    -t $CPUS \
+    -d $DB/pfam \
+    $SAMPLE/virus/orfs/$SAMPLE/$SAMPLE.pep \
+    $SAMPLE/pfam/hmmscan/$SAMPLE
+
+mkdir -p $SAMPLE/pfam/annotation/$SAMPLE && cp -r $SAMPLE/pfam/hmmscan/$SAMPLE/report/* $SAMPLE/pfam/annotation/$SAMPLE
+cut -f1,3 $SAMPLE/pfam/annotation/$SAMPLE/annotation.txt | \
+     tail -n +2 | \
+     apptainer exec  $APPTAINER/pfam-kit-0.0.1.sif \
+     tsv-utils add_headline "#protein_id\\tpfam" - \
+     > $SAMPLE/pfam/summarize/$SAMPLE.tsv
+
+# 21. kegg
+
+mkdir -p $SAMPLE/kegg/diamond
+mkdir -p $SAMPLE/kegg/summarize
+mkdir -p $SAMPLE/kegg/annotation
+
+apptainer exec -B $DB  $APPTAINER/kegg-diamond-0.0.1.sif \
+    kegg-diamond \
+    -c $CPUS \
+    -s more-sensitive \
+    -k prokaryota \
+    -d $DB/kegg \
+    -p "--evalue 1e-5 --id 60 --min-score 30" \
+    $SAMPLE/virus/orfs/$SAMPLE/$SAMPLE.pep \
+    $SAMPLE/kegg/diamond/$SAMPLE
+mkdir -p $SAMPLE/kegg/annotation/$SAMPLE && cp -r $SAMPLE/kegg/diamond/$SAMPLE/report/* $SAMPLE/kegg/annotation/$SAMPLE
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif \
+    tsv-utils add_headline \
+    "#protein_id\tkegg" \
+    $SAMPLE/kegg/annotation/$SAMPLE/kofam.txt \
+    > $SAMPLE/kegg/summarize/$SAMPLE.tsv
+
+# 22. amg
+
+mkdir -p $SAMPLE/amg/dbscan
+mkdir -p $SAMPLE/amg/annotation
+mkdir -p $SAMPLE/amg/summarize
+
+apptainer exec  $APPTAINER/amg-kit-0.0.1.sif \
+    amg-kit "-d 5 -r 5" \
+    $SAMPLE/virus/orfs/$SAMPLE/$SAMPLE.bed \
+    $SAMPLE/vog/annotation/$SAMPLE.tsv \
+    $SAMPLE/kegg/summarize/$SAMPLE.tsv \
+    $SAMPLE/pfam/summarize/$SAMPLE.tsv \
+    $SAMPLE/amg/dbscan/$SAMPLE
+
+cp $SAMPLE/amg/dbscan/$SAMPLE/report/AMGs.txt \
+   $SAMPLE/amg/annotation/$SAMPLE.tsv
+
+apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif \
+    tsv-utils subset -k -c10  \
+    $SAMPLE/amg/annotation/$SAMPLE.tsv \
+     AMG,AMG? | \
+    cut -f2,6,7,8,9,10 |\
+    apptainer exec  $APPTAINER/biostack-suits-0.0.3.sif \
+    tsv-utils view -c - \
+    > $SAMPLE/amg/summarize/$SAMPLE.tsv
+
+# 23. coverm
+
+mkdir -p $SAMPLE/coverage/summarize
+mkdir -p $SAMPLE/coverage/coverm
+apptainer exec  $APPTAINER/coverm-0.6.1.sif \
+    coverm contig \
+    -r $SAMPLE/virus/contigs/$SAMPLE.fasta \
+    -t 40 \
+    -p minimap2-sr \
+    --exclude-supplementary --min-covered-fraction 0  \
+    -m rpkm tpm count length covered_bases variance \
+    -1 $SAMPLE/bmtagger/reads/$SAMPLE.R1.fastq \
+    -2 $SAMPLE/bmtagger/reads/$SAMPLE.R2.fastq \
+    -o $SAMPLE/coverage/coverm/$SAMPLE.tsv
+apptainer exec  $APPTAINER/coverm-0.6.1.sif \
+    coverm-utils cov \
+    $SAMPLE/coverage/coverm/$SAMPLE.tsv \
+    > $SAMPLE/coverage/summarize/$SAMPLE.tsv
+
+
+
+
+
+Bash
+cat samples | perl -lane 'print qq{sbatch --job-name=$F[0] --reservation=biostack_node --nodelist=47 --ntasks=40 --wrap "bash vtig-kit.sh -s $F[0] -t 40 1>$F[0].txt 2>&1"}' | bash
+
+第二阶段: 个性化扩展
+
+VIBRANT
+
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 4 ]; then
+    while getopts s:t: option
+    do
+        case "${option}"
+            in
+            s)sample=${OPTARG};;
+            t)cpus=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: vibrant.sh -s SRR4408051 -t 64 ;exit
+fi
+
+ulimit -u 65535
+
+export APPTAINER=/data/logictek/apptainer
+export DB=/data/logictek/db
+
+export SAMPLE=$sample
+export CPUS=$cpus
+
+mkdir -p $SAMPLE/VIBRANT/summarize
+
+apptainer exec -B $DB                 \
+    $APPTAINER/vibrant-1.2.1.sif      \
+    VIBRANT_run.py                    \
+         -i $SAMPLE.fasta             \
+         -folder $SAMPLE/VIBRANT      \
+         -t $CPUS                     \
+         -d $DB/databases             \
+         -m $DB/files
+
+apptainer exec $APPTAINER/vibrant-1.2.1.sif \
+    vtig-tk vtig                      \
+         -l VIBRANT                   \
+         -s ${SAMPLE}/VIBRANT/VIBRANT_${SAMPLE}/VIBRANT_results_${SAMPLE}/VIBRANT_summary_results_${SAMPLE}.tsv \
+      |sed "s/_fragment_*//"          \
+      >$SAMPLE/VIBRANT/summarize/$SAMPLE.tsv
+
+
+
+ phabox2
+
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 4 ]; then
+    while getopts s:t: option
+    do
+        case "${option}"
+            in
+            s)sample=${OPTARG};;
+            t)cpus=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: phabox2.sh -s SRR4408051 -t 64 ;exit
+fi
+
+export APPTAINER=/data/logictek/apptainer
+export DB=/data/logictek/db
+export SAMPLE=$sample
+export CPUS=$cpus
+
+mkdir -p $SAMPLE/phabox2/summarize
+mkdir -p $SAMPLE/phabox2/misc
+
+apptainer exec $APPTAINER/biostack-suits-0.0.3.sif  \
+   fastx-utils rename                               \
+      -m                                            \
+      $SAMPLE.fasta CONTIG                          \
+   1>$SAMPLE/phabox2/$SAMPLE.fasta                  \
+   2>$SAMPLE/phabox2/misc/maps.tsv
+
+apptainer exec -B $DB                              \
+    $APPTAINER/phabox-2.0.0.sif                    \
+    phabox2 --task end_to_end                      \
+        --dbdir $DB/phabox2-db                     \
+        --outpth $SAMPLE/phabox2/predict           \
+        --contigs $SAMPLE/phabox2/$SAMPLE.fasta    \
+        --len 500                                  \
+        --threads $CPUS
+
+apptainer exec $APPTAINER/biostack-suits-0.0.3.sif \
+   tsv-utils replace                               \
+      -c 1                                         \
+       $SAMPLE/phabox2/misc/maps.tsv               \
+       $SAMPLE/phabox2/predict/final_prediction/final_prediction_summary.tsv   \
+   >$SAMPLE/phabox2/summarize/$SAMPLE.tsv
+
+rm -rf $SAMPLE/phabox2/$SAMPLE.fasta
+
+ PhaGCN2
+
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 4 ]; then
+    while getopts s: option
+    do
+        case "${option}"
+            in
+            s)sample=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: PhaGCN.sh -s SRR4408051 ;exit
+fi
+
+export APPTAINER=/data/logictek/apptainer
+export DB=/data/logictek/db
+export SAMPLE=$sample
+export CPUS=$cpus
+
+mkdir -p $SAMPLE/PhaGCN2/summarize
+
+rsync -avP /biostack/database/PhaGCN-db/* $SAMPLE/PhaGCN2/predict/
+cp $SAMPLE.fasta $SAMPLE/PhaGCN2/predict/
+cd $SAMPLE/PhaGCN2/predict/
+
+apptainer exec $APPTAINER/PhaGCN-2.3.sif       \
+    python ./run_Speed_up.py                   \
+        --contigs $SAMPLE.fasta                \
+        --len 1800                             \
+        --outpath PhaGCN
+
+mv PhaGCN  ../
+cd ../../../
+rm -rf $SAMPLE/PhaGCN2/predict
+cp $SAMPLE/PhaGCN2/PhaGCN/final_network.ntw $SAMPLE/PhaGCN2/summarize/$SAMPLE.tsv
+
+ vhost-kt | Host - Prediction
+
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 4 ]; then
+    while getopts s:t: option
+    do
+        case "${option}"
+            in
+            s)sample=${OPTARG};;
+            t)cpus=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: vhost-kit.sh -s SRR4408051 -t 64 ;exit
+fi
+
+export APPTAINER=/data/logictek/apptainer
+export DB=/data/logictek/db
+
+export SAMPLE=$sample
+export CPUS=$cpus
+
+mkdir -p $SAMPLE/vhost/summarize
+
+apptainer exec -B $DB                           \
+    $APPTAINER/vhost-kit-0.0.1.sif              \
+    vhost-kit                                   \
+       -t $CPUS                                 \
+       -d $DB/vhost-db                          \
+       -b "-max_target_seqs 1000 -dust no -word_size 18" \
+       -m "-c 0.95 -m 1 -g 1"                   \
+       -v "-r 0.7 -n 2"                         \
+       -s uniques                               \
+       $SAMPLE.fasta                            \
+       $SAMPLE/vhost/spacer_match
+
+cp $SAMPLE/vhost/spacer_match/report/virus-host.tsv $SAMPLE/vhost/summarize/$SAMPLE.tsv
+
+iphop | Host - Prediction
+
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 4 ]; then
+    while getopts s:t: option
+    do
+        case "${option}"
+            in
+            s)sample=${OPTARG};;
+            t)cpus=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: iphop.sh -s SRR4408051 -t 64 ;exit
+fi
+
+export APPTAINER=/data/logictek/apptainer
+export DB=/data/logictek/db
+
+export SAMPLE=$sample
+export CPUS=$cpus
+
+mkdir -p $SAMPLE/iphop/summarize
+
+apptainer exec                                  \
+    $APPTAINER/iphop-1.3.3.sif                  \
+    iphop predict                               \
+       --num_threads  $CPUS                     \
+       --db_dir $DB/iPHoP-db                    \
+       --fa_file $SAMPLE.fasta                  \
+       --out_dir $SAMPLE/iphop/predict 
+
+
+
+
+
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 4 ]; then
+    while getopts s:t: option
+    do
+        case "${option}"
+            in
+            s)sample=${OPTARG};;
+            t)cpus=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: vibrant.sh -s SRR4408051 -t 64 ;exit
+fi
+
+export APPTAINER=/data/logictek/apptainer
+export DB=/data/logictek/db
+export SAMPLE=$sample
+export CPUS=$cpus
+export PRJ=LT-2024-1027-1
+
+cd /data/logictek/$PRJ
+
+SECONDS=0
+
+#VIBRANT
+
+ulimit -u 65535
+mkdir -p $SAMPLE/VIBRANT/summarize
+
+apptainer exec -B $DB                            \
+    $APPTAINER/vibrant-1.2.1.sif                 \
+    VIBRANT_run.py                               \
+         -i $SAMPLE/virus/contigs/$SAMPLE.fasta  \
+         -folder $SAMPLE/VIBRANT                 \
+         -t $CPUS                                \
+         -d $DB/vibrant-db/databases             \
+         -m $DB/vibrant-db/files
+
+apptainer exec $APPTAINER/vibrant-1.2.1.sif     \
+    vtig-tk vtig                                \
+         -l VIBRANT                             \
+         -s ${SAMPLE}/VIBRANT/VIBRANT_${SAMPLE}/VIBRANT_results_${SAMPLE}/VIBRANT_summary_results_${SAMPLE}.tsv \
+      |sed "s/_fragment_*//"                    \
+      >$SAMPLE/VIBRANT/summarize/$SAMPLE.tsv
+
+#phabox2
+
+mkdir -p $SAMPLE/phabox2/summarize
+mkdir -p $SAMPLE/phabox2/misc
+
+apptainer exec $APPTAINER/biostack-suits-0.0.3.sif  \
+    fastx-utils rename                              \
+       -m                                           \
+       $SAMPLE/virus/contigs/$SAMPLE.fasta CONTIG   \
+    1>$SAMPLE/phabox2/$SAMPLE.fasta                 \
+    2>$SAMPLE/phabox2/misc/maps.tsv
+
+apptainer exec -B $DB                              \
+    $APPTAINER/phabox-2.0.0.sif                    \
+    phabox2 --task end_to_end                      \
+        --dbdir $DB/phabox2-db                     \
+        --outpth $SAMPLE/phabox2/predict           \
+        --contigs $SAMPLE/phabox2/$SAMPLE.fasta    \
+        --len 1                                    \
+        --threads $CPUS
+
+apptainer exec $APPTAINER/biostack-suits-0.0.3.sif \
+   tsv-utils replace                               \
+      -c 1                                         \
+       $SAMPLE/phabox2/misc/maps.tsv               \
+       $SAMPLE/phabox2/predict/final_prediction/final_prediction_summary.tsv   \
+   >$SAMPLE/phabox2/summarize/$SAMPLE.tsv
+
+rm -rf $SAMPLE/phabox2/$SAMPLE.fasta
+
+#PhaGCN2
+
+mkdir -p $SAMPLE/PhaGCN2/summarize
+mkdir -p $SAMPLE/PhaGCN2/predict/
+rsync -avP $DB/PhaGCN-db/* $SAMPLE/PhaGCN2/predict/
+cp  $SAMPLE/virus/contigs/$SAMPLE.fasta $SAMPLE/PhaGCN2/predict/
+cd $SAMPLE/PhaGCN2/predict/
+
+apptainer exec $APPTAINER/PhaGCN-2.3.sif       \
+    python ./run_Speed_up.py                   \
+        --contigs $SAMPLE.fasta                \
+        --len 1800                             \
+        --outpath PhaGCN
+
+mv PhaGCN  ../
+cd ../../../
+rm -rf $SAMPLE/PhaGCN2/predict
+cp $SAMPLE/PhaGCN2/PhaGCN/final_network.ntw $SAMPLE/PhaGCN2/summarize/$SAMPLE.tsv
+
+#vhost
+
+mkdir -p $SAMPLE/vhost/summarize
+
+apptainer exec -B $DB                           \
+    $APPTAINER/vhost-kit-0.0.1.sif              \
+    vhost-kit                                   \
+       -t $CPUS                                 \
+       -d $DB/vhost-db                          \
+       -b "-max_target_seqs 1000 -dust no -word_size 18" \
+       -m "-c 0.95 -m 1 -g 1"                   \
+       -v "-r 0.7 -n 2"                         \
+       -s uniques                               \
+       $SAMPLE/virus/contigs/$SAMPLE.fasta      \
+       $SAMPLE/vhost/spacer_match
+
+cp $SAMPLE/vhost/spacer_match/report/virus-host.tsv $SAMPLE/vhost/summarize/$SAMPLE.tsv
+
+duration=$SECONDS
+echo "$((duration / 60)) minutes and $((duration % 60)) seconds elapsed."
+
+
+ 
+
+
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 4 ]; then
+    while getopts s:t: option
+    do
+        case "${option}"
+            in
+            s)sample=${OPTARG};;
+            t)cpus=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: vibrant.sh -s SRR4408051 -t 64 ;exit
+fi
+
+export APPTAINER=/data/logictek/apptainer
+export DB=/data/logictek/db
+export SAMPLE=$sample
+export CPUS=$cpus
+export PRJ=LT-2024-1027-1
+
+cd /data/logictek/$PRJ
+
+SECONDS=0
+
+#VIBRANT
+mkdir -p $SAMPLE/VIBRANT/summarize
+
+apptainer exec -B $DB                            \
+    $APPTAINER/vibrant-1.2.1.sif                 \
+    VIBRANT_run.py                               \
+         -i $SAMPLE/virus/contigs/$SAMPLE.fasta  \
+         -folder $SAMPLE/VIBRANT                 \
+         -t $CPUS                                \
+         -d $DB/vibrant-db/databases             \
+         -m $DB/vibrant-db/files
+
+apptainer exec $APPTAINER/vibrant-1.2.1.sif     \
+    vtig-tk vtig                                \
+         -l VIBRANT                             \
+         -s ${SAMPLE}/VIBRANT/VIBRANT_${SAMPLE}/VIBRANT_results_${SAMPLE}/VIBRANT_summary_results_${SAMPLE}.tsv \
+      |sed "s/_fragment_*//"                    \
+      >$SAMPLE/VIBRANT/summarize/$SAMPLE.tsv
+
+#phabox2
+
+mkdir -p $SAMPLE/phabox2/summarize
+mkdir -p $SAMPLE/phabox2/misc
+
+apptainer exec $APPTAINER/biostack-suits-0.0.3.sif  \
+    fastx-utils rename                              \
+       -m                                           \
+       $SAMPLE/virus/contigs/$SAMPLE.fasta CONTIG   \
+    1>$SAMPLE/phabox2/$SAMPLE.fasta                 \
+    2>$SAMPLE/phabox2/misc/maps.tsv
+
+apptainer exec -B $DB                              \
+    $APPTAINER/phabox-2.0.0.sif                    \
+    phabox2 --task end_to_end                      \
+        --dbdir $DB/phabox2-db                     \
+        --outpth $SAMPLE/phabox2/predict           \
+        --contigs $SAMPLE/phabox2/$SAMPLE.fasta    \
+        --len 500                                  \
+        --threads $CPUS
+
+apptainer exec $APPTAINER/biostack-suits-0.0.3.sif \
+   tsv-utils replace                               \
+      -c 1                                         \
+       $SAMPLE/phabox2/misc/maps.tsv               \
+       $SAMPLE/phabox2/predict/final_prediction/final_prediction_summary.tsv   \
+   >$SAMPLE/phabox2/summarize/$SAMPLE.tsv
+
+rm -rf $SAMPLE/phabox2/$SAMPLE.fasta
+
+
+
+#PhaGCN2
+
+mkdir -p $SAMPLE/PhaGCN2/summarize
+mkdir -p $SAMPLE/PhaGCN2/predict/
+rsync -avP $DB/PhaGCN-db/* $SAMPLE/PhaGCN2/predict/
+cp $SAMPLE/phabox2/$SAMPLE.fasta $SAMPLE/PhaGCN2/predict/
+cd $SAMPLE/PhaGCN2/predict/
+
+apptainer exec $APPTAINER/PhaGCN-2.3.sif       \
+    python ./run_Speed_up.py                   \
+        --contigs $SAMPLE.fasta                \
+        --len 1800                             \
+        --outpath PhaGCN
+
+mv PhaGCN  ../
+cd ../../../
+rm -rf $SAMPLE/PhaGCN2/predict
+cp $SAMPLE/PhaGCN2/PhaGCN/final_network.ntw $SAMPLE/PhaGCN2/summarize/$SAMPLE.tsv
+
+#vhost
+
+mkdir -p $SAMPLE/vhost/summarize
+
+apptainer exec -B $DB                           \
+    $APPTAINER/vhost-kit-0.0.1.sif              \
+    vhost-kit                                   \
+       -t $CPUS                                 \
+       -d $DB/vhost-db                          \
+       -b "-max_target_seqs 1000 -dust no -word_size 18" \
+       -m "-c 0.95 -m 1 -g 1"                   \
+       -v "-r 0.7 -n 2"                         \
+       -s uniques                               \
+       $SAMPLE/virus/contigs/$SAMPLE.fasta      \
+       $SAMPLE/vhost/spacer_match
+
+cp $SAMPLE/vhost/spacer_match/report/virus-host.tsv $SAMPLE/vhost/summarize/$SAMPLE.tsv
+
+duration=$SECONDS
+echo "$((duration / 60)) minutes and $((duration % 60)) seconds elapsed."
+
+
+
+
+Bash
+# gzip test
+
+cd raw_data
+cat  ../samples  | perl -lane  'print qq{gzip -t $_}' | parallel -j 4  1>../test.out 2>&1
+
+# node segmentation
+
+tsv-utils paste samples  node-list > submit
+
+# data rsync
+
+cat submit | perl -lane 'print qq{sbatch --job-name=$F[0] --reservation=biostack_node --nodelist=$F[1] --ntasks=1 --wrap "bash rsync.sh  -s $F[0] 1>$F[0].txt 2>&1"}'
+cat node-list | perl -lane 'print qq{sbatch --job-name=$F[0] --reservation=biostack_node --nodelist=$F[1] --ntasks=1 --wrap "cd /data/logictek/LT-2024-1027-1/raw_data && ls 1>/share/bioinfo/biostack/LT-2024-1027-1/$F[0].txt 2>&1"}' | bash
+
+# submit
+
+cat submit | perl -lane 'print qq{sbatch --job-name=$F[0] --reservation=biostack_node --nodelist=$F[1] --ntasks=16 --wrap "bash vtig-kit.sh -s $F[0] -t 16 1>$F[0].txt 2>&1"}'
+cat submit | perl -lane 'print qq{sbatch --job-name=$F[0] --reservation=biostack_node --nodelist=$F[1] --ntasks=1 --wrap "bash qstats.sh -s $F[0] 1>$F[0].txt 2>&1"}'
+cat submit | perl -lane 'print qq{sbatch --job-name=$F[0] --reservation=biostack_node --nodelist=$F[1] --ntasks=16 --wrap "bash ext-analysis.sh -s $F[0] -t 16 1>$F[0].txt 2>&1"}'
+
+
+ani-kit
+
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 2 ]; then
+    while getopts t: option
+    do
+        case "${option}"
+            in
+            t)cpus=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: vOTU-kit.sh -t 128 ;exit
+fi
+
+export APPTAINER=/data/logictek/apptainer
+export DB=/data/logictek/db
+export CPUS=$cpus
+
+SECONDS=0
+
+cd /data/logictek/LT-2024-1027-1
+mkdir vOTU
+
+apptainer exec $APPTAINER/ani-kit-0.0.1.sif ani-kit  \
+    -t $CPUS                                         \
+    vOTU/virus/virus.fasta                           \
+    vOTU/ani
+duration=$SECONDS
+
+echo "$((duration / 60)) minutes and $((duration % 60)) seconds elapsed." 
+
+vOTU-gen
+
+Bash
+#!/usr/bin/env bash
+
+export APPTAINER=/data/logictek/apptainer
+export DB=/data/logictek/db
+
+SECONDS=0
+
+cd /data/logictek/LT-2024-1027-1
+
+cut -f1 vOTU/ani/report/clust.txt                       \
+    |apptainer exec $APPTAINER/biostack-suits-0.0.3.sif \
+        fastx-utils subseq                              \
+        vOTU/contigs/virus/virus.fasta -                \
+    |apptainer exec $APPTAINER/biostack-suits-0.0.3.sif \
+        fastx-utils rename                              \
+        -m - vOTU                                       \
+    1> vOTU/vOTU.fasta                                  \
+    2> vOTU/maps.txt
+  
+duration=$SECONDS
+
+echo "$((duration / 60)) minutes and $((duration % 60)) seconds elapsed." 
+
+vOTU-genomad
+
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 2 ]; then
+    while getopts t: option
+    do
+        case "${option}"
+            in
+            t)cpus=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: virus-taxify.sh -t 64 ;exit
+fi
+
+export APPTAINER=/data/logictek/apptainer
+export DB=/data/logictek/db
+export CPUS=$cpus
+
+mkdir -p vOTU/geNomad/summarize
+mkdir -p vOTU/geNomad/annotation
+
+cd /data/logictek/LT-2024-1027-1
+
+SECONDS=0
+
+apptainer exec  -B $DB $APPTAINER/genomad-1.7.6.sif genomad \
+    end-to-end            \
+    --cleanup             \
+    --threads $CPUS       \
+    --sensitivity 4.2     \
+    --splits 4            \
+    vOTU/vOTU.fasta       \
+    vOTU/geNomad/identify \
+    $DB/genomad/genomad_db
+
+cut -f1,4 vOTU/geNomad/identify/vOTU_annotate/vOTU_taxonomy.tsv   \
+   |tail -n +2                                                    \
+   |apptainer exec -B $DB $APPTAINER/biostack-suits-0.0.3.sif     \
+      taxon-utils translate                                       \
+      -c2 $DB/genomad/genomad_db/taxon.map  -                     \
+   |cut -f1,3                                                     \
+   |sed 's/\t/\tk:Viruses,/'                                      \
+   >vOTU/geNomad/summarize/virus.taxid
+
+duration=$SECONDS
+
+echo "$((duration / 60)) minutes and $((duration % 60)) seconds elapsed." 
+
+vOTU-PhaGCN
+
+Bash
+#!/usr/bin/env bash
+
+export APPTAINER=/data/logictek/apptainer
+export DB=/data/logictek/db
+
+cd /data/logictek/LT-2024-1027-1
+SECONDS=0
+
+mkdir -p vOTU/PhaGCN2/summarize
+
+rsync -avP $DB/PhaGCN-db/* vOTU/PhaGCN2/predict/
+cp vOTU/vOTU.fasta vOTU/PhaGCN2/predict/
+cd vOTU/PhaGCN2/predict/
+
+apptainer exec $APPTAINER/PhaGCN-2.3.sif       \
+    python ./run_Speed_up.py                   \
+        --contigs vOTU.fasta                   \
+        --len 1800                             \
+        --outpath PhaGCN
+
+mv PhaGCN  ../
+cd ../../../
+rm -rf vOTU/PhaGCN2/predict
+cp vOTU/PhaGCN2/PhaGCN/final_network.ntw vOTU/PhaGCN2/summarize/vOTU.tsv
+
+duration=$SECONDS
+
+echo "$((duration / 60)) minutes and $((duration % 60)) seconds elapsed." 
+
+pgv-kit.sh
+
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 2 ]; then
+    while getopts t: option
+    do
+        case "${option}"
+            in
+            t)cpus=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: pgv-kit.sh -t 64 ;exit
+fi
+
+export APPTAINER=/data/logictek/apptainer
+export CPUS=$cpus
+
+
+cd /data/logictek/LT-2024-1027-1
+
+SECONDS=0
+
+apptainer exec $APPTAINER/pgv-kit-0.0.1.sif      \
+   pgv-kit                                       \
+       -n 60                                     \
+       -t $CPUS                                  \
+       -l vOTU                                   \
+       vOTU/vOTU.fasta                           \
+       vOTU/ORFs
+
+duration=$SECONDS
+
+echo "$((duration / 60)) minutes and $((duration % 60)) seconds elapsed." 
+
+votu-quant
+
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 4 ]; then
+    while getopts s:t: option
+    do
+        case "${option}"
+            in
+            s)sample=${OPTARG};;
+            t)cpus=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: votu-quant.sh -s SRR4408051 -t 16 ;exit
+fi
+
+
+export APPTAINER=/data/logictek/apptainer
+export SAMPLE=$sample
+export CPUS=$cpus
+
+cd /data/logictek/LT-2024-1027-1
+
+SECONDS=0
+
+mkdir -p $SAMPLE/vOTU/quant/summarize
+mkdir -p $SAMPLE/vOTU/quant/coverm
+
+apptainer exec  --env TMPDIR=/data/logictek/tmp       \
+    -B /data/logictek/tmp                             \
+    $APPTAINER/coverm-0.6.1.sif                       \
+    coverm contig      \
+    -r vOTU/vOTU.fasta \
+    -t $CPUS           \
+    -p minimap2-sr     \
+    --exclude-supplementary --min-covered-fraction 0   \
+    -m rpkm tpm count length covered_bases variance    \
+    -1 $SAMPLE/bmtagger/reads/${SAMPLE}.R1.fastq.gz    \
+    -2 $SAMPLE/bmtagger/reads/${SAMPLE}.R2.fastq.gz    \
+    -o $SAMPLE/vOTU/quant/$SAMPLE.tsv
+
+apptainer exec $APPTAINER/coverm-0.6.1.sif  \
+    coverm-utils cov                        \
+    $SAMPLE/vOTU/quant/$SAMPLE.tsv          \
+    > $SAMPLE/vOTU/quant/summarize/$SAMPLE.tsv
+
+duration=$SECONDS
+
+echo "$((duration / 60)) minutes and $((duration % 60)) seconds elapsed." 
+
+vOTU-table
+
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 2 ]; then
+    while getopts r: option
+    do
+        case "${option}"
+            in
+            r)resource=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: vOTU-table.sh -r resource ;exit
+fi
+
+export APPTAINER=/data/logictek/apptainer
+export RESOURCE=$resource
+
+cd /data/logictek/LT-2024-1027-1
+cp /share/bioinfo/biostack/LT-2024-1027-1/samples ./
+
+SECONDS=0
+
+apptainer exec $APPTAINER/vtab-kit-0.0.2.sif vtab-kit \
+    samples                                  \
+    $RESOURCE                                \
+    vOTU/geNomad/summarize/virus.taxid       \
+    vOTU/vtab
+
+cp vOTU/vtab/report/* vOTU/
+
+duration=$SECONDS
+echo "$((duration / 60)) minutes and $((duration % 60)) seconds elapsed."
+
+
+aai-kit.sh
+
+Bash
+#!/usr/bin/env bash
+
+if [ $# -eq 2 ]; then
+    while getopts t: option
+    do
+        case "${option}"
+            in
+            t)cpus=${OPTARG};;
+        esac
+    done
+else
+    echo [usage]: aai-kit.sh -t 64 ;exit
+fi
+
+export APPTAINER=/data/logictek/apptainer
+export CPUS=$cpus
+
+cd /data/logictek/LT-2024-1027-1
+
+SECONDS=0
+
+apptainer exec $APPTAINER/aai-kit-0.0.2.sif      \
+   aai-kit                                       \
+       -t $CPUS                                  \
+       vOTU/ORFs/report/vOTU.pep                 \
+       vOTU/ORFs/report/vOTU.bed                 \
+       vOTU/aai
+
+duration=$SECONDS
+echo "$((duration / 60)) minutes and $((duration % 60)) seconds elapsed." 
+
+
+
+Bash
+bash multigal-kit.sh
+sbatch --job-name=ani --reservation=biostack_node --nodelist=node-3-8 --ntasks=64 --wrap "bash ani-kit.sh -t 64 1>ani.txt 2>&1"
+sbatch --job-name=gen --reservation=biostack_node --nodelist=node-3-8 --ntasks=64 --wrap "bash vOTU-gen.sh 1>vOTU.txt 2>&1"
+cat submit | perl -lane 'print qq{sbatch --job-name=$F[0] --reservation=biostack_node --nodelist=$F[1] --ntasks=16 --wrap "bash vOTU-quant.sh -s $F[0] -t 16  1>$F[0].txt 2>&1"}'
+sbatch --job-name=table --reservation=biostack_node --nodelist=node-3-8 --ntasks=16 --wrap "bash vOTU-table.sh -r vOTU/quant 1>vOTU-table.txt 2>&1"
+sbatch --job-name=pgv --reservation=biostack_node --nodelist=node-3-8 --ntasks=64 --wrap "bash pgv-kit.sh -t 64 1>vOTU-prodigal.txt 2>&1"
+sbatch --job-name=genomad --reservation=biostack_node --nodelist=node-3-8 --ntasks=64 --wrap "bash vOTU-aai.sh -t 64 1>vOTU-aai.txt 2>&1"
+
+
+
+
+
