@@ -1,0 +1,17 @@
+Cohort,Group1,Group2,ANOSIM_R,ANOSIM_P,ANOSIM_FDR
+Rochester_1_USA,Healthy_controls,IBS_D,0.0514,0.048,0.256
+Rochester_1_USA,Healthy_controls,IBS_C,0.0126,0.263,0.701333333
+Rochester_1_USA,IBS_D,IBS_C,0.0744,0.011,0.096
+Cambridge_UK,Healthy_controls,IBS_D,0.1501,0.012,0.096
+Cambridge_UK,Healthy_controls,IBS_M,0.0358,0.159,0.5088
+Cambridge_UK,IBS_D,IBS_M,0.0503,0.085,0.34
+Christchurch_New_Zealand,Healthy_controls,IBS_D,0.0108,0.358,0.818285714
+Christchurch_New_Zealand,Healthy_controls,IBS_C,-0.0885,0.786,0.868266667
+Christchurch_New_Zealand,Healthy_controls,IBS_M,-0.0602,0.733,0.868266667
+Christchurch_New_Zealand,Healthy_controls,IBS_U,-0.158,0.75,0.868266667
+Christchurch_New_Zealand,IBS_D,IBS_C,-0.0678,0.744,0.868266667
+Christchurch_New_Zealand,IBS_D,IBS_M,-0.0521,0.735,0.868266667
+Christchurch_New_Zealand,IBS_D,IBS_U,-0.1852,0.775,0.868266667
+Christchurch_New_Zealand,IBS_C,IBS_M,-0.0576,0.814,0.868266667
+Christchurch_New_Zealand,IBS_C,IBS_U,-0.2132,0.872,0.872
+Christchurch_New_Zealand,IBS_M,IBS_U,-0.1575,0.631,0.868266667
